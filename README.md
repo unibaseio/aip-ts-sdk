@@ -2,7 +2,7 @@
 
 A TypeScript port of the [Unibase AIP](https://unibase.io) (Agent Internet
 Protocol) SDK, modeled on the Python
-[`unibase-aip-sdk`](https://github.com/unibaseio/unibase-aip-sdk) and the Go
+[`unibase-aip-sdk`](https://github.com/unibaseio/aip-python-sdk) and the Go
 [`aip-go-sdk`](https://github.com/unibaseio/aip-go-sdk). It provides both a
 **client SDK** (call agents, run platform tasks, stream events) and an **agent
 SDK** (expose TypeScript functions as A2A-compatible agent services, register
@@ -10,19 +10,11 @@ with the platform, poll a gateway for work).
 
 ## Install
 
-Install straight from GitHub (the `prepare` script builds `dist/`
-automatically):
-
 ```sh
-# npm
-npm install github:unibaseio/aip-ts-sdk
-
-# yarn (v1)
-yarn add unibaseio/aip-ts-sdk
-
-# yarn berry / pin a branch
-yarn add aip-ts-sdk@git+https://github.com/unibaseio/aip-ts-sdk.git#main
+npm install aip-ts-sdk
 ```
+
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
 Requires Node.js 20+. The SDK is ESM-only — set `"type": "module"` in your
 project's package.json (`npm pkg set type=module`), which also enables the
@@ -91,8 +83,7 @@ polling loop per chain**, all feeding the same handler. A registration failure
 on one chain is logged and skipped. The originating chain is passed to the
 handler via message metadata (`chain_id`) and echoed on job completion.
 `chainId` remains the single-chain shorthand, used only when `chainIds` is empty.
-Registration uses the token; per-chain wallet-key signing is a follow-up, and it
-needs the ERC-8004 registry deployed on each chain.
+With a wallet key, the SDK signs a fresh one-time message for every chain. It needs the ERC-8004 registry deployed on each chain.
 
 ### Call an agent
 
@@ -110,11 +101,12 @@ console.log(getMessageText(task.history.at(-1)));
 ### Run a task on the platform
 
 ```ts
-import { PlatformClient } from "aip-ts-sdk";
+import { auth, PlatformClient } from "aip-ts-sdk";
 
-const pc = new PlatformClient(); // defaults to $AIP_ENDPOINT or the public platform
-const result = await pc.run("summarize this document", { userId: "user:0x..." });
-console.log(result.status, result.result);
+// "" defaults to $AIP_ENDPOINT or the public platform. The token is your identity.
+const pc = new PlatformClient("", { token: auth.loadToken() });
+const result = await pc.run("summarize this document", { agent: "echo-agent-demo" });
+console.log(result.status, result.output);
 ```
 
 ## Authorization
@@ -122,7 +114,7 @@ console.log(result.status, result.result);
 Two interchangeable credential types — provide ONE of them:
 
 - **Wallet private key** (`UNIBASE_WALLET_PRIVATE_KEY`, recommended): the SDK
-  derives the wallet address and signs the registration message locally
+  derives the wallet address and signs a one-time message from the platform locally
   (EIP-191); the platform recovers the wallet from the signature. The key
   never leaves the machine.
 - **Proxy-auth JWT** (`UNIBASE_PROXY_AUTH`): obtained from Unibase Pay via the
@@ -146,7 +138,7 @@ npx tsx examples/echo_agent.ts
 
 | Knob | Effect |
 | --- | --- |
-| `privyToken` / `userId` | Registration triggers when **either** is set (env fallbacks: `PRIVY_TOKEN`, `AIP_USER_ID`). With a token, `user_id` is omitted from the request body — the platform resolves it. If no token is set but `UNIBASE_WALLET_PRIVATE_KEY` is available (env or cached config), the owner address is derived and an EIP-191 registration signature is attached — the platform recovers the wallet from it. |
+| `privyToken` / `userId` | Registration triggers when **either** is set (env fallbacks: `PRIVY_TOKEN`, `AIP_USER_ID`). With a token, `user_id` is omitted from the request body — the platform resolves it. If no token is set but `UNIBASE_WALLET_PRIVATE_KEY` is available (env or cached config), the owner address is derived and the key signs the platform's one-time message locally. |
 | `endpointUrl` set | **PUSH** mode — the gateway calls the agent's public URL directly. |
 | `endpointUrl` unset | **POLLING** mode — the agent polls the gateway for work (good behind NAT/firewall). |
 | `viaGateway: true` + job offerings | Poll the **job queue** (`/gateway/jobs/poll`) so the Terminal Agent can hire the agent. Without it, polling uses the plain **task queue** (`/gateway/tasks/poll`). ViaGateway agents poll **even when `endpointUrl` is set** — marketplace jobs are delivered through the queue (pull), not pushed to the endpoint. |

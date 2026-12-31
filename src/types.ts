@@ -204,9 +204,9 @@ export interface AgentConfig {
   message?: string;
 }
 
-/** The primary price (base_call_fee), defaulting to 0.001. */
+/** The primary price (base_call_fee), 0.001 when unset; 0 makes the agent free. */
 export function price(c: AgentConfig): number {
-  return c.costModel?.baseCallFee || 0.001;
+  return c.costModel?.baseCallFee ?? 0.001;
 }
 
 export function handleOrName(c: AgentConfig): string {

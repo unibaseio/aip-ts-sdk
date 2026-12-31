@@ -1,6 +1,6 @@
 {
   "name": "aip-ts-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Unibase AIP (Agent Internet Protocol) SDK for TypeScript — expose functions as A2A agent services, register with the platform, poll a gateway for work",
   "license": "MIT",
   "type": "module",
