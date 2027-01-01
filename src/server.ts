@@ -26,12 +26,8 @@ export interface RegistrationConfig {
   description?: string;
   userId?: string;
   privyToken?: string;
-  /**
-   * Token-less registration auth: an EIP-191 signature over `message`; the
-   * platform recovers the wallet address from it (see `auth.signMessage`).
-   */
-  signature?: string;
-  message?: string;
+  /** Signs the platform's one-time message locally, a fresh one per chain. Never sent. */
+  walletKey?: string;
   aipEndpoint?: string;
   endpointUrl?: string;
   gatewayUrl?: string;
@@ -49,12 +45,19 @@ export interface RegistrationConfig {
 const MAX_TASKS = 1000;
 const POLL_INTERVAL_MS = 3_000;
 
+interface Registration {
+  chainId: number;
+  agentId: string;
+  /** Proves to the gateway which agent is polling and reporting. */
+  token: string;
+}
+
 /** An A2A-compliant server exposing a single agent. */
 export class A2AServer {
   private tasks = new Map<string, Task>();
   private agentId = "";
   /** Per-chain registrations (chain-scoped agent IDs) from registration. */
-  private registrations: Array<{ chainId: number; agentId: string }> = [];
+  private registrations: Registration[] = [];
   private httpServer?: http.Server;
   private stopped = false;
 
@@ -304,10 +307,10 @@ export class A2AServer {
   private async registerWithAIP(cfg: RegistrationConfig): Promise<void> {
     const endpoint = cfg.aipEndpoint || "";
     const client = new PlatformClient(endpoint);
-    // Register once per chain (token auth): each chain mints its own ERC-8004
+    // Register once per chain: each chain mints its own ERC-8004
     // identity and returns a distinct chain-scoped agent ID. A failure on one
     // chain is logged and skipped so the others still come up.
-    const regs: Array<{ chainId: number; agentId: string }> = [];
+    const regs: Registration[] = [];
     for (const chainId of this.chainList(cfg)) {
       console.log(`Registering agent on chain ${chainId} (handle erc8004:${cfg.handle})`);
       try {
@@ -324,13 +327,11 @@ export class A2AServer {
             jobOfferings: cfg.jobOfferings,
             jobResources: cfg.jobResources,
             chainId,
-            signature: cfg.signature,
-            message: cfg.message,
           },
-          { userId: cfg.userId, privyToken: cfg.privyToken },
+          { userId: cfg.userId, privyToken: cfg.privyToken, walletKey: cfg.walletKey },
         );
         const agentId = (result.agent_id as string) || `${chainId}:erc8004:${cfg.handle}`;
-        regs.push({ chainId, agentId });
+        regs.push({ chainId, agentId, token: (result.gateway_token as string) || "" });
         console.log(`Agent registered on chain ${chainId}: ${agentId}`);
       } catch (e) {
         // Non-fatal: the service still runs without this chain's registration.
@@ -345,32 +346,29 @@ export class A2AServer {
   // ---------------------------------------------------------------- polling
 
   /**
-   * Launch the gateway polling loops: one per registered chain in job-queue
-   * mode (each chain has its own chain-scoped agent ID and job queue), or a
-   * single handle-keyed loop in task-queue mode (or as a fallback when there
-   * are no registrations).
+   * Launch one gateway polling loop per registered chain: each registration has
+   * its own agent ID, queue and token. Without a registration there is no token,
+   * so the gateway will normally refuse; one loop keyed by handle is still
+   * started for local development.
    */
   private async startPolling(cfg: RegistrationConfig): Promise<void> {
     const useJobQueue = (cfg.jobOfferings?.length ?? 0) > 0 || !!cfg.viaGateway;
-    if (!useJobQueue) {
-      await this.pollLoop(cfg, cfg.handle, undefined, false);
-      return;
+    let regs = this.registrations;
+    if (regs.length === 0) {
+      console.warn("Agent is not registered with AIP: the gateway will refuse to hand it work");
+      regs = [{ chainId: 0, agentId: cfg.handle, token: "" }];
     }
-    const regs =
-      this.registrations.length > 0
-        ? this.registrations
-        : [{ chainId: 0, agentId: cfg.handle }]; // fallback: poll by handle
-    await Promise.all(
-      regs.map((r) => this.pollLoop(cfg, r.agentId, r.chainId || undefined, true)),
-    );
+    await Promise.all(regs.map((reg) => this.pollLoop(cfg, reg, useJobQueue)));
   }
 
   private async pollLoop(
     cfg: RegistrationConfig,
-    pollAgent: string,
-    chainId: number | undefined,
+    reg: Registration,
     useJobQueue: boolean,
   ): Promise<void> {
+    const pollAgent = reg.agentId;
+    const chainId = reg.chainId || undefined;
+    const headers: Record<string, string> = reg.token ? { "X-Agent-Token": reg.token } : {};
     const gatewayUrl = (cfg.gatewayUrl ?? "").replace(/\/+$/, "");
     const pollEndpoint = `${gatewayUrl}/gateway/${useJobQueue ? "jobs" : "tasks"}/poll`;
     const completeEndpoint = `${gatewayUrl}/gateway/${useJobQueue ? "jobs" : "tasks"}/complete`;
@@ -382,8 +380,15 @@ export class A2AServer {
     while (!this.stopped) {
       try {
         const q = new URLSearchParams({ agent: pollAgent, timeout: "5.0" });
-        const resp = await fetch(`${pollEndpoint}?${q}`, { signal: AbortSignal.timeout(30_000) });
+        const resp = await fetch(`${pollEndpoint}?${q}`, {
+          headers,
+          signal: AbortSignal.timeout(30_000),
+        });
         if (!resp.ok) {
+          const reason = (await resp.text().catch(() => "")).slice(0, 200);
+          if (resp.status === 401 || resp.status === 403) {
+            console.warn(`Gateway poll for ${pollAgent} returned ${resp.status}: ${reason}`);
+          }
           await sleep(POLL_INTERVAL_MS);
           continue;
         }
@@ -397,9 +402,9 @@ export class A2AServer {
           `Received assignment ${assignmentId} from Gateway (agent=${pollAgent}, chain=${chainId ?? ""}, job_queue=${useJobQueue})`,
         );
         if (useJobQueue) {
-          await this.processGatewayJob(assignmentId, payload, completeEndpoint, chainId);
+          await this.processGatewayJob(assignmentId, payload, completeEndpoint, headers, chainId);
         } else {
-          await this.processGatewayTask(assignmentId, payload, completeEndpoint);
+          await this.processGatewayTask(assignmentId, payload, completeEndpoint, headers);
         }
       } catch {
         await sleep(POLL_INTERVAL_MS);
@@ -412,6 +417,7 @@ export class A2AServer {
     jobId: string,
     jobData: Record<string, unknown>,
     completeEndpoint: string,
+    headers: Record<string, string>,
     chainId?: number,
   ): Promise<void> {
     const jobInput = (jobData.job_input as string) ?? "";
@@ -426,17 +432,19 @@ export class A2AServer {
     } catch (e) {
       errMsg = (e as Error).message;
     }
-    await postJson(
+    const sent = await postJson(
       completeEndpoint,
       jobCompletionBody(jobId, jobData.agent_id, result, chainId, errMsg),
+      headers,
     );
-    console.log(`Job ${jobId} completed and result submitted to job queue (chain ${chainId ?? ""})`);
+    if (sent) console.log(`Job ${jobId} completed and result submitted to job queue (chain ${chainId ?? ""})`);
   }
 
   private async processGatewayTask(
     taskId: string,
     taskData: Record<string, unknown>,
     completeEndpoint: string,
+    headers: Record<string, string>,
   ): Promise<void> {
     const payload = (taskData.payload ?? {}) as Record<string, unknown>;
     const params = (payload.params ?? {}) as Record<string, unknown>;
@@ -459,8 +467,8 @@ export class A2AServer {
       body.error = (e as Error).message;
       delete body.result;
     }
-    await postJson(completeEndpoint, body);
-    console.log(`Task ${taskId} completed and result submitted`);
+    const sent = await postJson(completeEndpoint, body, headers);
+    if (sent) console.log(`Task ${taskId} completed and result submitted`);
   }
 }
 
@@ -528,18 +536,22 @@ export function jobCompletionBody(
   return body;
 }
 
-async function postJson(url: string, body: unknown): Promise<void> {
+/** Hand a result back to the gateway; say so when it is refused. */
+async function postJson(url: string, body: unknown, headers: Record<string, string>): Promise<boolean> {
   try {
     const resp = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(30_000),
     });
-    resp.body?.cancel();
+    const reason = await resp.text();
+    if (resp.ok) return true;
+    console.error(`Gateway refused the result (${resp.status}): ${reason.slice(0, 200)}`);
   } catch (e) {
     console.error(`Failed to submit result: ${(e as Error).message}`);
   }
+  return false;
 }
 
 function sleep(ms: number): Promise<void> {

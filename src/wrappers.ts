@@ -36,7 +36,7 @@ export interface ExposeOptions {
    * `userId` (token-less path) is set; falls back to the PRIVY_TOKEN and
    * AIP_USER_ID env vars respectively. If neither is set, the wallet address
    * is derived locally from UNIBASE_WALLET_PRIVATE_KEY (env or cached config)
-   * and an EIP-191 registration signature is attached.
+   * and the key signs the platform's one-time registration message locally.
    */
   handle?: string;
   userId?: string;
@@ -59,9 +59,6 @@ export interface ExposeOptions {
   /** Skip registration on start (register out of band). */
   disableAutoRegister?: boolean;
 }
-
-/** The registration message signed in wallet-key mode (platform default). */
-const REGISTRATION_MESSAGE = "Create an AIP agent";
 
 /**
  * Turn a plain function into an A2A agent service: builds the agent card,
@@ -113,14 +110,11 @@ export function exposeAsA2A(options: ExposeOptions, fn: AgentFunction): A2AServe
   // Resolve account integration settings.
   let resolvedUserId = options.userId || process.env.AIP_USER_ID || "";
   const privyToken = options.privyToken || process.env.PRIVY_TOKEN || "";
-  let signature = "";
-  let signedMessage = "";
+  let walletKey = "";
   if (!privyToken) {
     // Wallet-key mode: without a Bearer token the platform authenticates
-    // registration by recovering the wallet from an EIP-191 signature.
-    // Derive the owner address and sign the registration message locally from
-    // UNIBASE_WALLET_PRIVATE_KEY (env or cached config) — the key itself
-    // never leaves the machine.
+    // registration by a signature over a one-time message it issues. The server
+    // signs it locally when it registers; the key never leaves the machine.
     const key = auth.loadPrivateKey();
     if (key) {
       try {
@@ -132,8 +126,7 @@ export function exposeAsA2A(options: ExposeOptions, fn: AgentFunction): A2AServe
           );
         } else {
           if (!resolvedUserId) resolvedUserId = wallet;
-          signedMessage = REGISTRATION_MESSAGE;
-          signature = auth.signMessage(key, signedMessage);
+          walletKey = key;
         }
       } catch (e) {
         console.warn(`wrappers: ignoring invalid UNIBASE_WALLET_PRIVATE_KEY: ${(e as Error).message}`);
@@ -154,8 +147,7 @@ export function exposeAsA2A(options: ExposeOptions, fn: AgentFunction): A2AServe
       description: options.description,
       userId: resolvedUserId,
       privyToken,
-      signature,
-      message: signedMessage,
+      walletKey,
       aipEndpoint: options.aipEndpoint,
       endpointUrl: options.endpointUrl ?? "",
       gatewayUrl: options.gatewayUrl,
